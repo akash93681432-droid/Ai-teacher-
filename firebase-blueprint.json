@@ -1,0 +1,141 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user preferences and learning progress for SARA AI",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name"
+        },
+        "language": {
+          "type": "string",
+          "enum": ["hi", "hinglish", "en"],
+          "description": "Preferred UI and AI language"
+        },
+        "voiceName": {
+          "type": "string",
+          "enum": ["Aoede", "Kore", "Leda", "Zephyr"],
+          "description": "Preferred Gemini Live voice name"
+        },
+        "themeMode": {
+          "type": "string",
+          "enum": ["system", "light", "dark"],
+          "description": "App theme preference"
+        },
+        "kidsStars": {
+          "type": "integer",
+          "description": "Encouragement stars earned in Kids Teacher mode"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()"
+        }
+      },
+      "required": ["userId", "displayName", "language", "voiceName", "themeMode", "kidsStars", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A saved conversation thread across Voice, Smart AI, or Kids Teacher mode",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["voice", "smart", "kids"],
+          "description": "Assistant mode for this conversation"
+        },
+        "preview": {
+          "type": "string",
+          "description": "Short preview snippet of the latest message"
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of messages in the conversation"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()"
+        }
+      },
+      "required": ["userId", "title", "mode", "preview", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message turn in a conversation",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Denormalized owner Firebase Auth UID"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Speaker role"
+        },
+        "text": {
+          "type": "string",
+          "description": "Message text content"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["voice", "smart", "kids"],
+          "description": "Assistant mode that produced this message"
+        },
+        "sources": {
+          "type": "array",
+          "description": "Optional list of grounding source URLs or labels"
+        },
+        "hasAttachment": {
+          "type": "boolean",
+          "description": "Whether the user turn included an image or document"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written with FieldValue.serverTimestamp()"
+        }
+      },
+      "required": ["userId", "role", "text", "mode", "hasAttachment", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user SARA AI preferences and kids learning stars"
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned conversation threads"
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user-owned conversation"
+    }
+  }
+}

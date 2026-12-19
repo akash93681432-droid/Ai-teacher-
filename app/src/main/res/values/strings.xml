@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">SARA AI</string>
+    <string name="nav_voice">आवाज़</string>
+    <string name="nav_smart">स्मार्ट AI</string>
+    <string name="nav_kids">टीचर</string>
+    <string name="nav_history">इतिहास</string>
+    <string name="sara_avatar_desc">सारा AI असिस्टेंट अवतार</string>
+    <string name="sara_teacher_desc">सारा दीदी किड्स टीचर</string>
+    <string name="kids_banner_desc">बच्चों के सीखने की दुनिया</string>
+    <string name="mic_button_start">बोलें</string>
+    <string name="mic_button_stop">रोकें</string>
+    <string name="interrupt_button">बीच में बोलें</string>
+    <string name="reconnect_button">फिर से जोड़ें</string>
+    <string name="sign_in_google">Google से साइन इन करें</string>
+    <string name="sign_out">साइन आउट</string>
+    <string name="voice_status_idle">बात करने के लिए माइक दबाएँ</string>
+    <string name="voice_status_connecting">सारा से जुड़ रहे हैं…</string>
+    <string name="voice_status_listening">सुन रही हूँ… बोलिए</string>
+    <string name="voice_status_speaking">सारा बोल रही हैं…</string>
+    <string name="voice_status_muted">माइक म्यूट है</string>
+    <string name="voice_status_interrupted">आप बोलिए, मैं सुन रही हूँ…</string>
+    <string name="permission_mic_title">माइक्रोफ़ोन की अनुमति चाहिए</string>
+    <string name="permission_mic_message">सारा से रीयल-टाइम आवाज़ में बात करने के लिए कृपया माइक्रोफ़ोन की अनुमति दें।</string>
+    <string name="permission_grant">अनुमति दें</string>
+    <string name="smart_input_hint">सारा से कुछ भी पूछें…</string>
+    <string name="kids_input_hint">सारा दीदी से पूछें या कहानी सुनें…</string>
+    <string name="toggle_google_search">Google Search</string>
+    <string name="toggle_deep_reasoning">गहन सोच</string>
+    <string name="attach_photo">फ़ोटो</string>
+    <string name="attach_camera">कैमरा</string>
+    <string name="attach_document">दस्तावेज़</string>
+    <string name="clear_chat">नई चैट</string>
+    <string name="send_message">भेजें</string>
+    <string name="sources_label">स्रोत (Google Search)</string>
+    <string name="child_safety_badge">चाइल्ड सेफ़्टी सक्रिय</string>
+</resources>

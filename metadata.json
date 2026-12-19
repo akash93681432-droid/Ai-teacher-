@@ -1,0 +1,6 @@
+{
+  "name": "SARA AI",
+  "description": "Hindi-first AI voice assistant, kids teacher, and smart reasoning companion powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
