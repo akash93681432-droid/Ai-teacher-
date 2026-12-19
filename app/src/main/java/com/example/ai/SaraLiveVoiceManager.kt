@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
+import com.example.core.NetworkUtils
 import com.example.data.AppLanguage
 import com.example.data.AssistantMode
 import com.example.data.SaraVoice
@@ -38,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 sealed interface LiveVoiceState {
@@ -58,13 +60,14 @@ data class LiveTranscriptEvent(
 
 /**
  * Real-time two-way audio manager using Firebase AI Logic Gemini Live API (`gemini-4-live`).
- * Streams 16kHz PCM mic input to LiveSession and plays back 24kHz PCM female Hindi voice output
- * with instant barge-in interruption and auto-reconnect.
+ * Streams 16kHz PCM mic input to LiveSession using `audio/pcm` (matching firebase-ai LiveSession)
+ * and plays back 24kHz PCM female Hindi voice output with barge-in interruption and safe reconnect.
  */
 @OptIn(PublicPreviewAPI::class)
 class SaraLiveVoiceManager(
     private val scope: CoroutineScope,
-    private val onTranscript: (LiveTranscriptEvent) -> Unit
+    private val onTranscript: (LiveTranscriptEvent) -> Unit,
+    private val isNetworkAvailable: () -> Boolean = { true }
 ) {
     companion object {
         private const val TAG = "SaraLiveVoice"
@@ -72,6 +75,8 @@ class SaraLiveVoiceManager(
         private const val OUTPUT_SAMPLE_RATE = 24000
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val LIVE_MODEL_NAME = "gemini-4-live"
+        // Matches firebase-ai 18.1.0 LiveSession.recordUserAudio MIME type exactly
+        private const val AUDIO_INPUT_MIME_TYPE = "audio/pcm"
     }
 
     private val _state = MutableStateFlow<LiveVoiceState>(LiveVoiceState.Idle)
@@ -83,6 +88,11 @@ class SaraLiveVoiceManager(
     private val _isMuted = MutableStateFlow(false)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
 
+    private val sessionGeneration = AtomicInteger(0)
+    private val reconnectAttempts = AtomicInteger(0)
+    private val audioLock = Any()
+
+    @Volatile
     private var session: LiveSession? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
@@ -97,6 +107,8 @@ class SaraLiveVoiceManager(
     private var activeLanguage: AppLanguage = AppLanguage.HINDI
     private var activeVoice: SaraVoice = SaraVoice.AOEDE
     private var initialGreetingPrompt: String? = null
+
+    @Volatile
     private var userRequestedStop = false
 
     fun toggleMute() {
@@ -118,23 +130,33 @@ class SaraLiveVoiceManager(
         initialGreetingPrompt = greetingPrompt
         userRequestedStop = false
         _isMuted.value = false
+        reconnectAttempts.set(0)
 
         stopInternal(resetToIdle = false)
+        val gen = sessionGeneration.incrementAndGet()
         sessionJob = scope.launch {
-            connectWithRetry()
+            connectWithRetry(generation = gen, startingAttempt = 0)
         }
     }
 
     fun sendTextPrompt(text: String) {
         val current = session ?: return
+        if (current.isClosed()) {
+            scheduleReconnect("कनेक्शन बंद था, फिर से जोड़ रहे हैं…")
+            return
+        }
         scope.launch(Dispatchers.IO) {
             try {
                 current.send(content("user") { text(text) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed sending text to live session", e)
-                _state.value = LiveVoiceState.Error("संदेश भेजने में समस्या आई। कृपया फिर कोशिश करें।")
+                Log.e(TAG, "Failed sending text to live session (cause=${e.cause})", e)
+                if (current.isClosed()) {
+                    scheduleReconnect("कनेक्शन टूट गया, फिर से जोड़ रहे हैं…")
+                } else {
+                    _state.value = LiveVoiceState.Error("संदेश भेजने में समस्या आई। कृपया फिर कोशिश करें।")
+                }
             }
         }
     }
@@ -156,7 +178,34 @@ class SaraLiveVoiceManager(
 
     fun stopSession() {
         userRequestedStop = true
+        sessionGeneration.incrementAndGet()
         stopInternal(resetToIdle = true)
+    }
+
+    private fun scheduleReconnect(reasonLog: String) {
+        if (userRequestedStop) return
+        if (!isNetworkAvailable()) {
+            Log.w(TAG, "$reasonLog (device offline)")
+            stopInternal(resetToIdle = false)
+            _state.value = LiveVoiceState.Error(NetworkUtils.OFFLINE_MESSAGE_HI)
+            return
+        }
+        val nextAttempt = reconnectAttempts.incrementAndGet()
+        if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
+            Log.w(TAG, "$reasonLog (max reconnect attempts reached)")
+            stopInternal(resetToIdle = false)
+            _state.value = LiveVoiceState.Error(
+                "कनेक्शन बार-बार टूट रहा है। कृपया नेटवर्क जाँचकर 'जोड़ें' दबाएँ।"
+            )
+            return
+        }
+        Log.w(TAG, "$reasonLog (attempt=$nextAttempt)")
+        val nextGen = sessionGeneration.incrementAndGet()
+        stopInternal(resetToIdle = false)
+        sessionJob = scope.launch {
+            delay(1000L * nextAttempt)
+            connectWithRetry(generation = nextGen, startingAttempt = nextAttempt)
+        }
     }
 
     private fun stopInternal(resetToIdle: Boolean) {
@@ -174,7 +223,9 @@ class SaraLiveVoiceManager(
         if (oldSession != null) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    oldSession.close()
+                    if (!oldSession.isClosed()) {
+                        oldSession.close()
+                    }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error closing LiveSession: ${e.message}")
                 }
@@ -186,9 +237,14 @@ class SaraLiveVoiceManager(
         }
     }
 
-    private suspend fun connectWithRetry() {
-        var attempt = 0
-        while (!userRequestedStop && attempt <= MAX_RECONNECT_ATTEMPTS) {
+    private suspend fun connectWithRetry(generation: Int, startingAttempt: Int) {
+        var attempt = startingAttempt
+        while (!userRequestedStop && generation == sessionGeneration.get() && attempt <= MAX_RECONNECT_ATTEMPTS) {
+            if (!isNetworkAvailable()) {
+                Log.w(TAG, "No active internet connection before LiveSession connect")
+                _state.value = LiveVoiceState.Error(NetworkUtils.OFFLINE_MESSAGE_HI)
+                return
+            }
             _state.value = if (attempt == 0) {
                 LiveVoiceState.Connecting
             } else {
@@ -214,34 +270,67 @@ class SaraLiveVoiceManager(
                 )
 
                 val newSession = withContext(Dispatchers.IO) { liveModel.connect() }
+                if (userRequestedStop || generation != sessionGeneration.get()) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            if (!newSession.isClosed()) newSession.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    return
+                }
                 session = newSession
 
                 initAudioTrack()
-                startReceiveLoop(newSession)
-                startAudioCaptureLoop(newSession)
+                startReceiveLoop(newSession, generation)
+                startAudioCaptureLoop(newSession, generation)
 
                 _state.value = LiveVoiceState.Listening
 
                 // Optional starter greeting when launching from Kids Teacher activity
                 val starter = initialGreetingPrompt
                 initialGreetingPrompt = null
-                if (!starter.isNullOrBlank()) {
+                if (!starter.isNullOrBlank() && !newSession.isClosed()) {
                     withContext(Dispatchers.IO) {
-                        newSession.send(content("user") { text(starter) })
+                        try {
+                            newSession.send(content("user") { text(starter) })
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed sending initial greeting prompt: ${e.message}")
+                        }
                     }
                 }
                 return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Live session connect failed (attempt $attempt)", e)
-                val msg = e.message.orEmpty().lowercase()
-                if ("app check" in msg || "403" in msg || "401" in msg || "permission" in msg) {
+                if (NetworkUtils.isAuthOrAppCheckError(e)) {
+                    Log.e(TAG, "Live session auth/App Check failure (attempt=$attempt)", e)
                     _state.value = LiveVoiceState.Error(
                         "सेवा सत्यापन (App Check) में समस्या आई: ${e.localizedMessage ?: "403"}"
                     )
                     return
                 }
+                if (NetworkUtils.isNetworkOrDnsError(e)) {
+                    val causeDesc = e.cause?.message ?: e.message ?: "DNS/network unavailable"
+                    Log.w(TAG, "Live session network/DNS failure (attempt=$attempt): $causeDesc")
+                    if (!isNetworkAvailable()) {
+                        _state.value = LiveVoiceState.Error(NetworkUtils.OFFLINE_MESSAGE_HI)
+                        return
+                    }
+                    // Allow only one quick retry for transient DNS glitches (e.g., EAI_AGAIN / EAI_NODATA)
+                    if (attempt >= 1) {
+                        _state.value = LiveVoiceState.Error(
+                            NetworkUtils.userFacingNetworkMessage(e) ?: NetworkUtils.DNS_ERROR_MESSAGE_HI
+                        )
+                        return
+                    }
+                    attempt++
+                    delay(1500L)
+                    continue
+                }
+                Log.w(TAG, "Live session connect failed (attempt=$attempt, cause=${e.cause?.message ?: e.message})")
                 attempt++
                 if (attempt > MAX_RECONNECT_ATTEMPTS) {
                     _state.value = LiveVoiceState.Error(
@@ -254,14 +343,16 @@ class SaraLiveVoiceManager(
         }
     }
 
-    private fun startReceiveLoop(liveSession: LiveSession) {
+    private fun startReceiveLoop(liveSession: LiveSession, generation: Int) {
         receiveJob = scope.launch(Dispatchers.IO) {
             val modelTurnText = StringBuilder()
             val userTurnText = StringBuilder()
             try {
                 liveSession.receive().collect { message: LiveServerMessage ->
+                    if (generation != sessionGeneration.get() || userRequestedStop) return@collect
                     when (message) {
                         is LiveServerContent -> {
+                            reconnectAttempts.set(0)
                             if (message.interrupted) {
                                 flushAudioOutput()
                                 _state.value = LiveVoiceState.Interrupted
@@ -283,7 +374,6 @@ class SaraLiveVoiceManager(
                             }
 
                             message.content?.parts?.forEach { part ->
-                                // Check for inline PCM audio chunks
                                 val data = (part as? com.google.firebase.ai.type.InlineDataPart)
                                 if (data != null && data.mimeType.startsWith("audio/pcm")) {
                                     playPcmChunk(data.inlineData)
@@ -313,17 +403,30 @@ class SaraLiveVoiceManager(
                         else -> Unit
                     }
                 }
-                if (!userRequestedStop) {
-                    Log.w(TAG, "LiveSession stream closed unexpectedly; attempting reconnect")
-                    connectWithRetry()
+                if (!userRequestedStop && generation == sessionGeneration.get()) {
+                    // Stop capture loop before reconnecting so sendAudioRealtime never hits a closed channel
+                    recordJob?.cancel()
+                    scheduleReconnect("LiveSession stream closed unexpectedly; reconnecting")
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Error receiving from LiveSession", e)
-                if (!userRequestedStop) {
+                val netMsg = NetworkUtils.userFacingNetworkMessage(e)
+                if (netMsg != null) {
+                    Log.w(TAG, "LiveSession stream dropped due to network/DNS: ${e.cause?.message ?: e.message}")
+                } else {
+                    Log.e(TAG, "Error receiving from LiveSession (cause=${e.cause})", e)
+                }
+                if (!userRequestedStop && generation == sessionGeneration.get()) {
+                    recordJob?.cancel()
+                    releaseAudioHardware()
+                    val detail = e.cause?.localizedMessage ?: e.localizedMessage
                     _state.value = LiveVoiceState.Error(
-                        "कनेक्शन टूट गया। 'फिर से जोड़ें' दबाएँ।"
+                        netMsg ?: if (!detail.isNullOrBlank()) {
+                            "कनेक्शन टूट गया: $detail"
+                        } else {
+                            "कनेक्शन टूट गया। 'जोड़ें' दबाएँ।"
+                        }
                     )
                 }
             }
@@ -331,7 +434,7 @@ class SaraLiveVoiceManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAudioCaptureLoop(liveSession: LiveSession) {
+    private fun startAudioCaptureLoop(liveSession: LiveSession, generation: Int) {
         recordJob = scope.launch(Dispatchers.IO) {
             val minBufferSize = AudioRecord.getMinBufferSize(
                 INPUT_SAMPLE_RATE,
@@ -355,68 +458,107 @@ class SaraLiveVoiceManager(
                 _state.value = LiveVoiceState.Error("माइक्रोफ़ोन शुरू नहीं हो सका। कृपया अनुमति जाँचें।")
                 return@launch
             }
-            audioRecord = recorder
-
-            try {
-                if (AcousticEchoCanceler.isAvailable()) {
-                    echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply {
-                        enabled = true
-                    }
+            synchronized(audioLock) {
+                if (userRequestedStop || generation != sessionGeneration.get()) {
+                    recorder.release()
+                    return@launch
                 }
-                if (NoiseSuppressor.isAvailable()) {
-                    noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply {
-                        enabled = true
+                audioRecord = recorder
+                try {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply {
+                            enabled = true
+                        }
                     }
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply {
+                            enabled = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Optional audio FX unavailable: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Optional audio FX unavailable: ${e.message}")
             }
 
             val pcmChunk = ByteArray(3200) // ~100ms at 16kHz 16-bit mono
             try {
                 recorder.startRecording()
-                while (isActive && !userRequestedStop) {
+                while (isActive && !userRequestedStop && generation == sessionGeneration.get()) {
+                    if (liveSession.isClosed() || session !== liveSession) {
+                        Log.w(TAG, "LiveSession closed while recording; stopping audio capture loop")
+                        break
+                    }
                     val read = recorder.read(pcmChunk, 0, pcmChunk.size)
                     if (read > 0 && !_isMuted.value) {
                         val copy = pcmChunk.copyOf(read)
                         val rms = computeRmsAmplitude(copy)
 
-                        // Simple responsive visual amplitude when user is speaking
                         if (_state.value !is LiveVoiceState.Speaking) {
                             _amplitude.value = rms
                         } else if (rms > 0.35f) {
-                            // Barge-in hint: user spoke loudly while Sara was talking
                             flushAudioOutput()
                             _state.value = LiveVoiceState.Interrupted
                             _amplitude.value = rms
                         }
 
-                        liveSession.sendAudioRealtime(
-                            InlineData(
-                                data = copy,
-                                mimeType = "audio/pcm;rate=$INPUT_SAMPLE_RATE"
+                        if (liveSession.isClosed() || session !== liveSession || generation != sessionGeneration.get()) {
+                            break
+                        }
+
+                        try {
+                            liveSession.sendAudioRealtime(
+                                InlineData(
+                                    data = copy,
+                                    mimeType = AUDIO_INPUT_MIME_TYPE
+                                )
                             )
-                        )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            val causeDesc = e.cause?.let { "${it::class.simpleName}: ${it.message}" } ?: e.message
+                            Log.w(TAG, "sendAudioRealtime failed (isClosed=${liveSession.isClosed()}, cause=$causeDesc)", e)
+                            if (!userRequestedStop && generation == sessionGeneration.get()) {
+                                // Only reconnect/error if this generation is still active; don't crash capture loop abruptly
+                                if (liveSession.isClosed()) {
+                                    scheduleReconnect("WebSocket closed during sendAudioRealtime; reconnecting")
+                                } else {
+                                    _state.value = LiveVoiceState.Error(
+                                        "आवाज़ भेजने में समस्या आई। 'फिर से जोड़ें' दबाएँ।"
+                                    )
+                                }
+                            }
+                            break
+                        }
                     } else if (_isMuted.value) {
                         delay(40)
+                    } else if (read < 0) {
+                        Log.w(TAG, "AudioRecord read returned error code: $read")
+                        delay(50)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Audio capture error", e)
-                if (!userRequestedStop) {
+                Log.e(TAG, "Audio capture loop error (cause=${e.cause})", e)
+                if (!userRequestedStop && generation == sessionGeneration.get()) {
                     _state.value = LiveVoiceState.Error("ऑडियो रिकॉर्डिंग में समस्या आई।")
                 }
             } finally {
-                try {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        recorder.stop()
+                synchronized(audioLock) {
+                    if (audioRecord === recorder) {
+                        try {
+                            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                recorder.stop()
+                            }
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            recorder.release()
+                        } catch (_: Exception) {
+                        }
+                        audioRecord = null
                     }
-                } catch (_: Exception) {
                 }
-                recorder.release()
-                if (audioRecord === recorder) audioRecord = null
             }
         }
     }
@@ -478,27 +620,43 @@ class SaraLiveVoiceManager(
     }
 
     private fun releaseAudioHardware() {
-        try {
-            echoCanceler?.release()
-            echoCanceler = null
-            noiseSuppressor?.release()
-            noiseSuppressor = null
-        } catch (_: Exception) {
-        }
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Exception) {
-        } finally {
+        synchronized(audioLock) {
+            try {
+                echoCanceler?.release()
+            } catch (_: Exception) {
+            } finally {
+                echoCanceler = null
+            }
+            try {
+                noiseSuppressor?.release()
+            } catch (_: Exception) {
+            } finally {
+                noiseSuppressor = null
+            }
+            val recorder = audioRecord
             audioRecord = null
-        }
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.release()
-        } catch (_: Exception) {
-        } finally {
+            if (recorder != null) {
+                try {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    recorder.release()
+                } catch (_: Exception) {
+                }
+            }
+            val track = audioTrack
             audioTrack = null
+            if (track != null) {
+                try {
+                    track.pause()
+                    track.flush()
+                    track.release()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 

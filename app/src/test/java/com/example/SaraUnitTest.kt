@@ -61,4 +61,35 @@ class SaraUnitTest {
         assertTrue(prompt.contains("step by step"))
         assertTrue(prompt.contains("Google Search"))
     }
+
+    @Test
+    fun `network utils classifies dns offline and auth errors properly`() {
+        val dnsCause = RuntimeException("android_getaddrinfo failed: EAI_NODATA (No address associated with hostname)")
+        val wrappedDns = RuntimeException("Something unexpected happened.", dnsCause)
+        assertTrue(com.example.core.NetworkUtils.isDnsResolutionError(wrappedDns))
+        assertTrue(com.example.core.NetworkUtils.isNetworkOrDnsError(wrappedDns))
+        assertEquals(
+            com.example.core.NetworkUtils.DNS_ERROR_MESSAGE_HI,
+            com.example.core.NetworkUtils.userFacingNetworkMessage(wrappedDns)
+        )
+
+        val unknownHost = java.net.UnknownHostException("firebasevertexai.googleapis.com")
+        assertTrue(com.example.core.NetworkUtils.isDnsResolutionError(unknownHost))
+        assertEquals(
+            com.example.core.NetworkUtils.DNS_ERROR_MESSAGE_HI,
+            com.example.core.NetworkUtils.userFacingNetworkMessage(unknownHost)
+        )
+
+        val refused = java.net.ConnectException("Failed to connect")
+        assertEquals(false, com.example.core.NetworkUtils.isDnsResolutionError(refused))
+        assertTrue(com.example.core.NetworkUtils.isNetworkOrDnsError(refused))
+        assertEquals(
+            com.example.core.NetworkUtils.NETWORK_UNREACHABLE_MESSAGE_HI,
+            com.example.core.NetworkUtils.userFacingNetworkMessage(refused)
+        )
+
+        val appCheckErr = RuntimeException("HTTP 403 App Check token invalid")
+        assertTrue(com.example.core.NetworkUtils.isAuthOrAppCheckError(appCheckErr))
+        assertEquals(null, com.example.core.NetworkUtils.userFacingNetworkMessage(appCheckErr))
+    }
 }

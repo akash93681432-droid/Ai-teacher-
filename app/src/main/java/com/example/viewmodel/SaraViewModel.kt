@@ -12,6 +12,7 @@ import com.example.ai.MediaAttachment
 import com.example.ai.MediaHelper
 import com.example.ai.SaraAiRepository
 import com.example.ai.SaraLiveVoiceManager
+import com.example.core.NetworkUtils
 import com.example.data.AppLanguage
 import com.example.data.AppSettings
 import com.example.data.AssistantMode
@@ -95,7 +96,8 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val voiceManager = SaraLiveVoiceManager(
         scope = viewModelScope,
-        onTranscript = ::handleLiveTranscript
+        onTranscript = ::handleLiveTranscript,
+        isNetworkAvailable = { NetworkUtils.isInternetAvailable(application) }
     )
     val liveVoiceState: StateFlow<LiveVoiceState> = voiceManager.state
     val liveAmplitude: StateFlow<Float> = voiceManager.amplitude
@@ -421,9 +423,11 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Smart AI generation failed", e)
+                Log.w(TAG, "Smart AI generation failed: ${e.cause?.message ?: e.message}")
                 removeMessageById(_smartMessages, placeholderId)
-                _smartError.value = e.localizedMessage ?: "जवाब लाने में समस्या आई।"
+                _smartError.value = NetworkUtils.userFacingNetworkMessage(e)
+                    ?: e.localizedMessage
+                    ?: "जवाब लाने में समस्या आई।"
             } finally {
                 _isSmartStreaming.value = false
             }
@@ -540,9 +544,11 @@ class SaraViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Kids Teacher failed", e)
+                Log.w(TAG, "Kids Teacher failed: ${e.cause?.message ?: e.message}")
                 removeMessageById(_kidsMessages, placeholderId)
-                _kidsError.value = e.localizedMessage ?: "कुछ गड़बड़ हो गई।"
+                _kidsError.value = NetworkUtils.userFacingNetworkMessage(e)
+                    ?: e.localizedMessage
+                    ?: "कुछ गड़बड़ हो गई।"
             } finally {
                 _isKidsStreaming.value = false
             }
